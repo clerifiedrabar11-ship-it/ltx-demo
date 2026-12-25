@@ -1,25 +1,21 @@
 import streamlit as st
-import requests
-import time
-import base64
+from huggingface_hub import InferenceClient
 
 st.title("LTX 2.5 Demo")
 st.write("Generate real videos with LTX-Video AI (Free via Hugging Face)")
 
 # --- Hugging Face Settings ---
 hf_token = "[HF_TOKEN_1]"
-hf_headers = {
-    "Authorization": f"Bearer {hf_token}",
-    "Content-Type": "application/json"
-}
+
+client = InferenceClient(
+    provider="auto",
+    api_key=hf_token
+)
 
 # --- Reference Image Upload ---
 uploaded_image = st.file_uploader("Upload a reference image (optional)", type=["png", "jpg", "jpeg", "webp"])
-image_base64 = None
 if uploaded_image:
     st.image(uploaded_image, caption="Your reference image", use_column_width=True)
-    img_bytes = uploaded_image.read()
-    image_base64 = base64.b64encode(img_bytes).decode("utf-8")
 
 # --- Prompt ---
 prompt = st.text_area("Describe your video scene:", max_chars=500, height=120)
@@ -33,6 +29,12 @@ duration = st.slider("Duration (seconds)", min_value=2, max_value=10, value=5)
 # --- Style ---
 style = st.selectbox("Visual style", ["Cinematic", "Anime", "Flat vector", "Photorealistic", "Watercolor", "3D Render"])
 
+# --- Model ---
+model = st.selectbox("Model", [
+    "Wan-AI/Wan2.2-TI2V-5B",
+    "Lightricks/LTX-Video-0.9.8-13B-distilled"
+])
+
 # --- Generate ---
 if st.button("Generate Video"):
     if not prompt:
@@ -40,76 +42,40 @@ if st.button("Generate Video"):
     else:
         status_box = st.empty()
         try:
-            # Step 1: Submit job to Hugging Face Inference API
-            status_box.info("Submitting job to Hugging Face...")
+            status_box.info("Generating your video... this may take a minute.")
 
             full_prompt = f"{style} style. {prompt}"
 
-            payload = {
-                "inputs": full_prompt,
-                "parameters": {
-                    "num_frames": duration * 8,
-                    "num_inference_steps": 30,
-                    "guidance_scale": 7.5
-                },
-                "options": {
-                    "wait_for_model": True
-                }
-            }
-
-            # If image uploaded, use image-to-video endpoint
-            if image_base64:
-                payload["inputs"] = {
-                    "image": image_base64,
-                    "prompt": full_prompt
-                }
-
-            response = requests.post(
-                "https://api-inference.huggingface.co/models/Lightricks/LTX-Video-0.9.8-13B-distilled",
-                headers=hf_headers,
-                json=payload,
-                timeout=300
+            # Use the new InferenceClient SDK
+            video_bytes = client.text_to_video(
+                full_prompt,
+                model=model,
+                num_frames=duration * 8,
+                guidance_scale=7.5
             )
 
-            if response.status_code == 200:
-                content_type = response.headers.get("content-type", "")
-
-                if "video" in content_type or "mp4" in content_type:
-                    status_box.success("Video generated!")
-                    st.video(response.content)
-                    st.download_button(
-                        label="Download Video",
-                        data=response.content,
-                        file_name="ltx_video.mp4",
-                        mime="video/mp4"
-                    )
-                elif "image" in content_type or "jpeg" in content_type:
-                    status_box.success("Frame generated!")
-                    st.image(response.content)
-                else:
-                    result = response.json()
-                    if isinstance(result, list) and len(result) > 0:
-                        st.video(bytes(result[0]))
-                    else:
-                        st.error("Unexpected response format.")
-                        st.write(result)
-
-            elif response.status_code == 503:
-                result = response.json()
-                eta = result.get("estimated_time", 60)
-                status_box.warning(f"Model is loading. Please wait {eta} seconds and try again.")
-
-            elif response.status_code == 401:
-                st.error("Invalid token. Check your Hugging Face API token.")
-
+            if video_bytes:
+                status_box.success("Video generated!")
+                st.video(video_bytes)
+                st.download_button(
+                    label="Download Video",
+                    data=video_bytes,
+                    file_name="ltx_video.mp4",
+                    mime="video/mp4"
+                )
             else:
-                st.error(f"API error: {response.status_code}")
-                st.write(response.text)
+                status_box.error("No video was returned. Try again.")
 
-        except requests.exceptions.Timeout:
-            st.error("Request timed out. The model may be loading. Try again in a minute.")
         except Exception as e:
-            st.error(f"Something went wrong: {e}")
+            error_msg = str(e)
+            if "401" in error_msg:
+                status_box.error("Invalid token. Check your Hugging Face API token.")
+            elif "503" in error_msg:
+                status_box.warning("Model is loading. Wait 1-2 minutes and try again.")
+            elif "credit" in error_msg.lower() or "quota" in error_msg.lower():
+                status_box.error("You may have run out of free credits. Try again tomorrow or upgrade.")
+            else:
+                status_box.error(f"Error: {error_msg}")
 
 # --- Summary ---
 st.divider()
@@ -117,4 +83,5 @@ st.subheader("Your Settings")
 st.write(f"**Scene:** {prompt if prompt else 'Not set'}")
 st.write(f"**Duration:** {duration} seconds")
 st.write(f"**Style:** {style}")
+st.write(f"**Model:** {model}")
 st.write(f"**Image:** {'Uploaded - ' + uploaded_image.name if uploaded_image else 'None'}")
