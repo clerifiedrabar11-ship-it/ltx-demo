@@ -1,20 +1,25 @@
 import streamlit as st
 import requests
 import time
+import base64
 
 st.title("LTX 2.5 Demo")
-st.write("Generate real videos with LTX-2.5 AI")
+st.write("Generate real videos with LTX-Video AI (Free via Hugging Face)")
 
-api_key = "ltxv_o6qWtaOcv7ntEQwswMWocE0wqKvshFaTd6Z9_q7kClk"
-headers = {
-    "Authorization": f"Bearer {api_key}",
+# --- Hugging Face Settings ---
+hf_token = "[HF_TOKEN_1]"
+hf_headers = {
+    "Authorization": f"Bearer {hf_token}",
     "Content-Type": "application/json"
 }
 
 # --- Reference Image Upload ---
 uploaded_image = st.file_uploader("Upload a reference image (optional)", type=["png", "jpg", "jpeg", "webp"])
+image_base64 = None
 if uploaded_image:
     st.image(uploaded_image, caption="Your reference image", use_column_width=True)
+    img_bytes = uploaded_image.read()
+    image_base64 = base64.b64encode(img_bytes).decode("utf-8")
 
 # --- Prompt ---
 prompt = st.text_area("Describe your video scene:", max_chars=500, height=120)
@@ -23,13 +28,10 @@ if st.button("Use sample prompt"):
     st.rerun()
 
 # --- Duration ---
-duration = st.slider("Duration (seconds)", min_value=2, max_value=20, value=8)
+duration = st.slider("Duration (seconds)", min_value=2, max_value=10, value=5)
 
 # --- Style ---
 style = st.selectbox("Visual style", ["Cinematic", "Anime", "Flat vector", "Photorealistic", "Watercolor", "3D Render"])
-
-# --- Model ---
-model = st.selectbox("Model", ["ltx-2-5-fast", "ltx-2-5-pro"])
 
 # --- Generate ---
 if st.button("Generate Video"):
@@ -38,72 +40,74 @@ if st.button("Generate Video"):
     else:
         status_box = st.empty()
         try:
-            # Step 1: Submit the job
-            status_box.info("Submitting job to LTX-2.5...")
+            # Step 1: Submit job to Hugging Face Inference API
+            status_box.info("Submitting job to Hugging Face...")
+
+            full_prompt = f"{style} style. {prompt}"
 
             payload = {
-                "prompt": prompt,
-                "model": model,
-                "duration": duration,
-                "resolution": "1280x720",
-                "fps": 24
+                "inputs": full_prompt,
+                "parameters": {
+                    "num_frames": duration * 8,
+                    "num_inference_steps": 30,
+                    "guidance_scale": 7.5
+                },
+                "options": {
+                    "wait_for_model": True
+                }
             }
 
+            # If image uploaded, use image-to-video endpoint
+            if image_base64:
+                payload["inputs"] = {
+                    "image": image_base64,
+                    "prompt": full_prompt
+                }
+
             response = requests.post(
-                "https://api.ltx.io/v2/text-to-video",
-                headers=headers,
+                "https://api-inference.huggingface.co/models/Lightricks/LTX-Video-0.9.8-13B-distilled",
+                headers=hf_headers,
                 json=payload,
-                timeout=30
+                timeout=300
             )
 
-            if response.status_code not in [200, 201, 202]:
+            if response.status_code == 200:
+                content_type = response.headers.get("content-type", "")
+
+                if "video" in content_type or "mp4" in content_type:
+                    status_box.success("Video generated!")
+                    st.video(response.content)
+                    st.download_button(
+                        label="Download Video",
+                        data=response.content,
+                        file_name="ltx_video.mp4",
+                        mime="video/mp4"
+                    )
+                elif "image" in content_type or "jpeg" in content_type:
+                    status_box.success("Frame generated!")
+                    st.image(response.content)
+                else:
+                    result = response.json()
+                    if isinstance(result, list) and len(result) > 0:
+                        st.video(bytes(result[0]))
+                    else:
+                        st.error("Unexpected response format.")
+                        st.write(result)
+
+            elif response.status_code == 503:
+                result = response.json()
+                eta = result.get("estimated_time", 60)
+                status_box.warning(f"Model is loading. Please wait {eta} seconds and try again.")
+
+            elif response.status_code == 401:
+                st.error("Invalid token. Check your Hugging Face API token.")
+
+            else:
                 st.error(f"API error: {response.status_code}")
                 st.write(response.text)
-            else:
-                job_data = response.json()
-                job_id = job_data.get("id", "")
 
-                if not job_id:
-                    st.error("No job ID returned.")
-                    st.write(job_data)
-                else:
-                    status_box.info(f"Job submitted! ID: {job_id}. Waiting for video...")
-
-                    # Step 2: Poll for completion
-                    for i in range(60):
-                        time.sleep(5)
-                        poll = requests.get(
-                            f"https://api.ltx.io/v2/text-to-video/{job_id}",
-                            headers=headers,
-                            timeout=15
-                        )
-
-                        if poll.status_code == 200:
-                            result = poll.json()
-                            status_val = result.get("status", "")
-
-                            if status_val == "completed":
-                                video_url = result.get("result", {}).get("video_url", "")
-                                if video_url:
-                                    status_box.success("Video generated!")
-                                    st.video(video_url)
-                                    st.markdown(f"[Download Video]({video_url})")
-                                else:
-                                    st.error("No video URL in result.")
-                                    st.write(result)
-                                break
-                            elif status_val == "failed":
-                                error_msg = result.get("error", "Unknown error")
-                                st.error(f"Generation failed: {error_msg}")
-                                st.write(result)
-                                break
-                            else:
-                                status_box.info(f"Status: {status_val}... ({(i+1)*5}s elapsed)")
-                        else:
-                            status_box.info(f"Polling... ({(i+1)*5}s elapsed)")
-                    else:
-                        st.warning("Timed out waiting. Check the LTX console for your video.")
-
+        except requests.exceptions.Timeout:
+            st.error("Request timed out. The model may be loading. Try again in a minute.")
         except Exception as e:
             st.error(f"Something went wrong: {e}")
 
@@ -113,5 +117,4 @@ st.subheader("Your Settings")
 st.write(f"**Scene:** {prompt if prompt else 'Not set'}")
 st.write(f"**Duration:** {duration} seconds")
 st.write(f"**Style:** {style}")
-st.write(f"**Model:** {model}")
 st.write(f"**Image:** {'Uploaded - ' + uploaded_image.name if uploaded_image else 'None'}")
